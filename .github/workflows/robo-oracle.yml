@@ -1,0 +1,42 @@
+# Robô que tenta criar a máquina GRATUITA da Oracle (São Paulo, ARM 4 OCPU / 24 GB) para o Florest Web,
+# sem depender do PC do dono. Roda a cada 5 min até conseguir; aí abre um aviso (issue) e se desliga.
+# Segredos (criptografados): OCI_API_KEY (chave privada da API), OCI_CONFIG (~/.oci/config), OCI_SSH_PUB.
+# Repositório público: o registro da execução é público — o robô não imprime identificadores da conta.
+name: robo-oracle
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+concurrency:
+  group: robo-oracle
+  cancel-in-progress: false
+permissions:
+  contents: read
+  issues: write
+  actions: write
+jobs:
+  tentar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install --quiet --disable-pip-version-check oci==2.193.0
+      - name: Tentar criar a máquina
+        env:
+          OCI_API_KEY: ${{ secrets.OCI_API_KEY }}
+          OCI_CONFIG: ${{ secrets.OCI_CONFIG }}
+          OCI_SSH_PUB: ${{ secrets.OCI_SSH_PUB }}
+          GH_TOKEN: ${{ github.token }}
+          ROBO_CI: '1'
+        run: |
+          umask 077
+          mkdir -p ~/.oci ~/.ssh
+          printf '%s\n' "$OCI_API_KEY" > ~/.oci/forest_oci_api.pem
+          printf '%s\n' "$OCI_CONFIG" > ~/.oci/config
+          printf '%s\n' "$OCI_SSH_PUB" > ~/.ssh/forest_oracle.pub
+          # 0 = conseguiu · 1 = máquina existe mas ainda não ligou · 2 = sem vaga (o normal enquanto espera)
+          set +e; python robo/robo_vm.py; r=$?; set -e
+          [ "$r" -le 2 ] || exit "$r"
