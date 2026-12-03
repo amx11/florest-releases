@@ -1,5 +1,6 @@
 # Robô que tenta criar a máquina GRATUITA da Oracle (São Paulo, ARM 4 OCPU / 24 GB) para o Florest Web,
-# sem depender do PC do dono. Roda a cada 5 min até conseguir; aí abre um aviso (issue) e se desliga.
+# sem depender do PC do dono. Tenta a cada 5 min até conseguir; aí abre um aviso (issue) e se desliga.
+# Corrente: cada execução dura ~5,5 h e dispara a seguinte; o cron fica só de reserva.
 # Segredos (criptografados): OCI_API_KEY (chave privada da API), OCI_CONFIG (~/.oci/config), OCI_SSH_PUB.
 # Repositório público: o registro da execução é público — o robô não imprime identificadores da conta.
 name: robo-oracle
@@ -17,7 +18,7 @@ permissions:
 jobs:
   tentar:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,5 +39,19 @@ jobs:
           printf '%s\n' "$OCI_CONFIG" > ~/.oci/config
           printf '%s\n' "$OCI_SSH_PUB" > ~/.ssh/forest_oracle.pub
           # 0 = conseguiu · 1 = máquina existe mas ainda não ligou · 2 = sem vaga (o normal enquanto espera)
-          set +e; python robo/robo_vm.py; r=$?; set -e
-          [ "$r" -le 2 ] || exit "$r"
+          # 3/4 = erro. O cron do GitHub atrasa ou nem dispara, então cada execução tenta a cada 5 min
+          # por ~5,5 h e, no fim, dispara a próxima. 3 erros seguidos = falha (o GitHub avisa por e-mail).
+          inicio=$(date +%s); erros=0
+          while [ $(( $(date +%s) - inicio )) -lt 19800 ]; do
+            set +e; python robo/robo_vm.py; r=$?; set -e
+            [ "$r" -eq 0 ] && exit 0
+            if [ "$r" -ge 3 ]; then
+              erros=$((erros + 1))
+              [ "$erros" -ge 3 ] && { echo "3 erros seguidos (código $r): robô parado"; exit "$r"; }
+            else
+              erros=0
+            fi
+            sleep 300
+          done
+          gh workflow run robo-oracle.yml --repo "$GITHUB_REPOSITORY" --ref main
+          echo "próxima rodada disparada"
