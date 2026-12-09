@@ -4,8 +4,9 @@ Por que existe: a região de São Paulo vive sem vaga para A1 ("Out of host capa
 tenta criar a máquina; a tarefa agendada "FlorestOracleRobo" o roda a cada 5 min até dar certo.
 Quando a máquina existe, grava o IP em vm.json, avisa no histórico e apaga a própria tarefa.
 
-Fica SEMPRE dentro do plano gratuito: 1 máquina A1 com 4 OCPU / 24 GB (o máximo grátis) e
-disco de 100 GB (o grátis vai até 200 GB). Rede própria liberando só 22 (SSH), 80 e 443.
+Tamanhos, em ordem: 4 OCPU / 24 GB e, se não houver vaga, 2 OCPU / 12 GB na mesma volta. Em 2026 a
+Oracle baixou o grátis do A1 para 2 OCPU / 12 GB em conta Free Tier; 4 / 24 segue grátis em conta
+paga (Pay As You Go). Disco de 100 GB (o grátis vai até 200 GB). Rede liberando só 22, 80 e 443.
 Histórico: ~/.forest/oracle/robo.log
 """
 from __future__ import annotations
@@ -25,9 +26,11 @@ LOG = AQUI / 'robo.log'
 VM_JSON = AQUI / 'vm.json'
 TAREFA = 'FlorestOracleRobo'
 NOME = 'florest-web'
-# Máximo do plano gratuito (decisão do dono). Contra a recuperação de máquina "ociosa" (CPU, rede E
-# memória < 20% por 7 dias) o serviço `lastro` do docker-compose segura memória e CPU acima de 20%.
-OCPUS, MEMORIA_GB, DISCO_GB = 4, 24, 100
+# Tamanhos em ordem de preferência (decisão do dono, 08/12/2026: "vamos tentar também 2 e 12"). Contra
+# a recuperação de máquina "ociosa" (CPU, rede E memória < 20% por 7 dias) o serviço `lastro` do
+# docker-compose segura 25% da memória e ~22% da CPU, seja qual for o tamanho que sair.
+TAMANHOS = ((4, 24), (2, 12))  # (OCPU, GB de memória)
+DISCO_GB = 100
 CHAVE_SSH = Path.home() / '.ssh' / 'forest_oracle.pub'
 # No GitHub Actions (repositório público): o registro da execução é público — nada de OCID nele; ao
 # conseguir, abre um aviso (issue, que vira e-mail para o dono) e desliga o próprio workflow.
@@ -96,12 +99,12 @@ def ip_publico(comp_cli, vcn_cli, comp: str, inst_id: str) -> str | None:
     return None
 
 
-def encerrar_robo(ip: str | None) -> None:
+def encerrar_robo(ip: str | None, ocpus: int, memoria_gb: int) -> None:
     """Conseguiu: o robô para de tentar (tarefa do Windows ou workflow do GitHub) e avisa."""
     if not NO_GITHUB:
         subprocess.run(['schtasks', '/Delete', '/TN', TAREFA, '/F'], capture_output=True)
         return
-    corpo = (f'A máquina gratuita da Oracle (4 OCPU / 24 GB, São Paulo) foi criada e está ligada.\n\n'
+    corpo = (f'A máquina da Oracle ({ocpus} OCPU / {memoria_gb} GB, São Paulo) foi criada e está ligada.\n\n'
              f'IP: `{ip}`\n\nPróximo passo: ligar o PC e pedir ao Claude para publicar o Florest Web nela '
              f'(`infra/oracle/publicar.sh`). O robô foi desligado.')
     subprocess.run(['gh', 'issue', 'create', '--title', 'Máquina Oracle criada — publicar o Florest Web',
@@ -121,8 +124,9 @@ def main() -> int:
         if ip:
             VM_JSON.write_text(json.dumps({'id': existente.id, 'ip': ip, 'estado': existente.lifecycle_state},
                                           indent=1), encoding='utf-8')
+            sc = existente.shape_config
             registrar(f'máquina já existe e está ligada: {ip} — robô encerrado')
-            encerrar_robo(ip)
+            encerrar_robo(ip, int(sc.ocpus), int(sc.memory_in_gbs))
             return 0
         registrar(f'máquina existe, estado {existente.lifecycle_state}; confiro de novo na próxima volta')
         return 1
@@ -132,31 +136,39 @@ def main() -> int:
     ads = [a.name for a in ident.list_availability_domains(comp).data]
     detalhes = dict(
         compartment_id=comp, display_name=NOME, shape='VM.Standard.A1.Flex',
-        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=OCPUS, memory_in_gbs=MEMORIA_GB),
         source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=img, boot_volume_size_in_gbs=DISCO_GB),
         create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=sub, assign_public_ip=True),
         metadata={'ssh_authorized_keys': CHAVE_SSH.read_text(encoding='utf-8').strip()},
     )
     for ad in ads:
-        try:
-            inst = comp_cli.launch_instance(oci.core.models.LaunchInstanceDetails(availability_domain=ad, **detalhes)).data
-        except oci.exceptions.ServiceError as e:
-            if e.status in (500, 429) or 'capacity' in str(e.message).lower():
-                registrar(f'sem vaga em {ad} ({e.status} {e.code}): tento de novo em 5 min')
-                continue
-            registrar(f'ERRO ao criar em {ad}: {e.status} {e.code}' + ('' if NO_GITHUB else f' {e.message}'))
-            return 3
-        registrar(f'MÁQUINA CRIADA em {ad}' + ('' if NO_GITHUB else f': {inst.id}') + ' — esperando ligar')
-        for _ in range(60):
-            time.sleep(10)
-            estado = comp_cli.get_instance(inst.id).data.lifecycle_state
-            if estado == 'RUNNING':
-                break
-        ip = ip_publico(comp_cli, vcn_cli, comp, inst.id)
-        VM_JSON.write_text(json.dumps({'id': inst.id, 'ip': ip, 'ad': ad}, indent=1), encoding='utf-8')
-        registrar(f'máquina ligada, IP {ip} — robô encerrado')
-        encerrar_robo(ip)
-        return 0
+        for ocpus, memoria_gb in TAMANHOS:
+            tam = f'{ocpus} OCPU/{memoria_gb} GB'
+            forma = oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=ocpus, memory_in_gbs=memoria_gb)
+            try:
+                inst = comp_cli.launch_instance(oci.core.models.LaunchInstanceDetails(
+                    availability_domain=ad, shape_config=forma, **detalhes)).data
+            except oci.exceptions.ServiceError as e:
+                if e.status in (500, 429) or 'capacity' in str(e.message).lower():
+                    registrar(f'sem vaga para {tam} em {ad} ({e.status} {e.code})')
+                    continue
+                if e.code == 'LimitExceeded':  # conta Free Tier: 4/24 passa do limite grátis
+                    registrar(f'{tam} acima do limite da conta em {ad}: tento o próximo tamanho')
+                    continue
+                registrar(f'ERRO ao criar {tam} em {ad}: {e.status} {e.code}' + ('' if NO_GITHUB else f' {e.message}'))
+                return 3
+            registrar(f'MÁQUINA CRIADA ({tam}) em {ad}' + ('' if NO_GITHUB else f': {inst.id}') + ' — esperando ligar')
+            for _ in range(60):
+                time.sleep(10)
+                estado = comp_cli.get_instance(inst.id).data.lifecycle_state
+                if estado == 'RUNNING':
+                    break
+            ip = ip_publico(comp_cli, vcn_cli, comp, inst.id)
+            VM_JSON.write_text(json.dumps({'id': inst.id, 'ip': ip, 'ad': ad, 'ocpus': ocpus,
+                                           'memoria_gb': memoria_gb}, indent=1), encoding='utf-8')
+            registrar(f'máquina ligada, IP {ip} — robô encerrado')
+            encerrar_robo(ip, ocpus, memoria_gb)
+            return 0
+    registrar('sem vaga em nenhum tamanho: tento de novo em 5 min')
     return 2
 
 
