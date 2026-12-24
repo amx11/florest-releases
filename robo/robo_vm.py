@@ -1,13 +1,20 @@
-"""Robô que cria a máquina GRATUITA da Oracle (Always Free, ARM A1) para o Florest Web.
+"""Robô que cria as máquinas GRATUITAS da Oracle (Always Free, São Paulo).
 
-Por que existe: a região de São Paulo vive sem vaga para A1 ("Out of host capacity"). Este script
-tenta criar a máquina; a tarefa agendada "FlorestOracleRobo" o roda a cada 5 min até dar certo.
-Quando a máquina existe, grava o IP em vm.json, avisa no histórico e apaga a própria tarefa.
+Por que existe: a região de São Paulo vive sem vaga ("Out of host capacity"). Este script tenta criar
+cada máquina que ainda falta; o GitHub Actions (ou a tarefa "FlorestOracleRobo") o roda a cada 5 min
+até dar certo. Quando uma máquina liga, grava o IP, avisa e segue tentando as que faltam; quando
+todas existem, o robô se desliga.
 
-Tamanhos, em ordem: 4 OCPU / 24 GB e, se não houver vaga, 2 OCPU / 12 GB na mesma volta. Em 2026 a
-Oracle baixou o grátis do A1 para 2 OCPU / 12 GB em conta Free Tier; 4 / 24 segue grátis em conta
-paga (Pay As You Go). Disco de 100 GB (o grátis vai até 200 GB). Rede liberando só 22, 80 e 443.
-Histórico: ~/.forest/oracle/robo.log
+Alvos (dono, 24/12/2026: "tem que tentar todas as opções possíveis"):
+- florest-web: ARM A1, 2 OCPU / 12 GB e, sem vaga, 1 OCPU / 6 GB. Disco de 100 GB. Em 2026 a Oracle
+  baixou o grátis do A1 para 2 OCPU / 12 GB em conta Free Tier; 4 / 24 saiu da lista porque a conta
+  recusa (LimitExceeded) e a chamada gasta a cota de pedidos.
+- nota-direta: micro x86 (VM.Standard.E2.1.Micro, 1 GB), disco de 50 GB, para o servidor do Nota Direta.
+
+A Oracle limita os pedidos de criação por conta ("429 TooManyRequests"). Dois pedidos seguidos fazem
+o segundo voltar 429 sem a Oracle sequer olhar a vaga: por isso há uma pausa entre os pedidos, e 429
+é registrado como "pedido recusado por excesso", nunca como "sem vaga".
+Rede liberando só 22, 80 e 443. Histórico: robo.log ao lado deste arquivo.
 """
 from __future__ import annotations
 
@@ -23,26 +30,36 @@ import oci
 
 AQUI = Path(__file__).resolve().parent
 LOG = AQUI / 'robo.log'
-VM_JSON = AQUI / 'vm.json'
 TAREFA = 'FlorestOracleRobo'
-NOME = 'florest-web'
-# Tamanhos em ordem de preferência (decisão do dono, 08/12/2026: "vamos tentar também 2 e 12"). Contra
-# a recuperação de máquina "ociosa" (CPU, rede E memória < 20% por 7 dias) o serviço `lastro` do
-# docker-compose segura 25% da memória e ~22% da CPU, seja qual for o tamanho que sair.
-TAMANHOS = ((4, 24), (2, 12))  # (OCPU, GB de memória)
-DISCO_GB = 100
 CHAVE_SSH = Path.home() / '.ssh' / 'forest_oracle.pub'
+CHAVE_SSH_ND = Path.home() / '.ssh' / 'notadireta_oracle.pub'
+# Contra a recuperação de máquina "ociosa" (CPU, rede E memória < 20% por 7 dias) o serviço `lastro`
+# do docker-compose do Florest segura 25% da memória e ~22% da CPU, seja qual for o tamanho que sair.
+ALVOS = (
+    dict(nome='florest-web', forma='VM.Standard.A1.Flex', tamanhos=((2, 12), (1, 6)), disco_gb=100,
+         chave=CHAVE_SSH, registro=AQUI / 'vm.json',
+         titulo='Máquina Oracle criada — publicar o Florest Web',
+         proximo='ligar o PC e pedir ao Claude para publicar o Florest Web nela (`infra/oracle/publicar.sh`)'),
+    dict(nome='nota-direta', forma='VM.Standard.E2.1.Micro', tamanhos=(None,), disco_gb=50,
+         chave=CHAVE_SSH_ND, registro=AQUI / 'vm-nota-direta.json',
+         titulo='Máquina Oracle criada — servidor do Nota Direta',
+         proximo='ligar o PC e pedir ao Claude para instalar o servidor do Nota Direta nela'),
+)
+PAUSA_ENTRE_PEDIDOS = 75  # segundos; medido em 24/12/2026: com 45 s ainda vinha 429 em metade dos pedidos
+TENTATIVAS_429 = 2
 # No GitHub Actions (repositório público): o registro da execução é público — nada de OCID nele; ao
-# conseguir, abre um aviso (issue, que vira e-mail para o dono) e desliga o próprio workflow.
+# conseguir, abre um aviso (issue, que vira e-mail para o dono) e, com tudo criado, desliga o workflow.
 NO_GITHUB = os.environ.get('ROBO_CI') == '1'
 PORTAS = (22, 80, 443)
+
+_ultimo_pedido = 0.0
 
 
 def registrar(texto: str) -> None:
     linha = f'{datetime.now():%Y-%m-%d %H:%M:%S}  {texto}'
     with LOG.open('a', encoding='utf-8') as f:
         f.write(linha + '\n')
-    print(linha)
+    print(linha, flush=True)
 
 
 def achar(lista, nome):
@@ -83,12 +100,14 @@ def garantir_rede(vcn_cli, comp: str) -> str:
     return sub.id
 
 
-def imagem_ubuntu(comp_cli, comp: str) -> str:
+def imagem_ubuntu(comp_cli, comp: str, forma: str) -> str:
+    """Ubuntu 24.04 mais recente que serve na forma pedida (ARM para A1, x86 para a micro)."""
     imgs = comp_cli.list_images(comp, operating_system='Canonical Ubuntu', operating_system_version='24.04',
-                                shape='VM.Standard.A1.Flex', sort_by='TIMECREATED', sort_order='DESC').data
+                                shape=forma, sort_by='TIMECREATED', sort_order='DESC').data
     if not imgs:
-        raise RuntimeError('nenhuma imagem Ubuntu 24.04 ARM encontrada')
-    return imgs[0].id
+        raise RuntimeError(f'nenhuma imagem Ubuntu 24.04 encontrada para {forma}')
+    completas = [i for i in imgs if 'Minimal' not in i.display_name]
+    return (completas or imgs)[0].id
 
 
 def ip_publico(comp_cli, vcn_cli, comp: str, inst_id: str) -> str | None:
@@ -99,17 +118,97 @@ def ip_publico(comp_cli, vcn_cli, comp: str, inst_id: str) -> str | None:
     return None
 
 
-def encerrar_robo(ip: str | None, ocpus: int, memoria_gb: int) -> None:
-    """Conseguiu: o robô para de tentar (tarefa do Windows ou workflow do GitHub) e avisa."""
+def descricao(tamanho) -> str:
+    return 'micro (1 GB)' if tamanho is None else f'{tamanho[0]} OCPU/{tamanho[1]} GB'
+
+
+def avisar(alvo: dict, ip: str | None, tam: str) -> None:
+    """Uma máquina ligou: abre o aviso (uma vez só) para o dono receber por e-mail."""
     if not NO_GITHUB:
-        subprocess.run(['schtasks', '/Delete', '/TN', TAREFA, '/F'], capture_output=True)
         return
-    corpo = (f'A máquina da Oracle ({ocpus} OCPU / {memoria_gb} GB, São Paulo) foi criada e está ligada.\n\n'
-             f'IP: `{ip}`\n\nPróximo passo: ligar o PC e pedir ao Claude para publicar o Florest Web nela '
-             f'(`infra/oracle/publicar.sh`). O robô foi desligado.')
-    subprocess.run(['gh', 'issue', 'create', '--title', 'Máquina Oracle criada — publicar o Florest Web',
-                    '--body', corpo], check=False)
-    subprocess.run(['gh', 'workflow', 'disable', 'robo-oracle.yml'], check=False)
+    ja = subprocess.run(['gh', 'issue', 'list', '--state', 'all', '--search', f'"{alvo["titulo"]}" in:title',
+                         '--json', 'number', '--jq', 'length'], capture_output=True, text=True)
+    if ja.returncode == 0 and ja.stdout.strip() not in ('', '0'):
+        return
+    corpo = (f'A máquina `{alvo["nome"]}` da Oracle ({tam}, São Paulo) foi criada e está ligada.\n\n'
+             f'IP: `{ip}`\n\nPróximo passo: {alvo["proximo"]}.')
+    subprocess.run(['gh', 'issue', 'create', '--title', alvo['titulo'], '--body', corpo], check=False)
+
+
+def encerrar_robo() -> None:
+    """Todas as máquinas existem: o robô para de tentar (tarefa do Windows ou workflow do GitHub)."""
+    registrar('todas as máquinas existem — robô encerrado')
+    if NO_GITHUB:
+        subprocess.run(['gh', 'workflow', 'disable', 'robo-oracle.yml'], check=False)
+    else:
+        subprocess.run(['schtasks', '/Delete', '/TN', TAREFA, '/F'], capture_output=True)
+
+
+def pedir(comp_cli, detalhes):
+    """Um pedido de criação, respeitando a pausa que a Oracle exige entre pedidos da mesma conta."""
+    global _ultimo_pedido
+    falta = PAUSA_ENTRE_PEDIDOS - (time.time() - _ultimo_pedido)
+    if falta > 0:
+        time.sleep(falta)
+    try:
+        return comp_cli.launch_instance(detalhes).data
+    finally:
+        _ultimo_pedido = time.time()
+
+
+def tentar(alvo: dict, comp_cli, vcn_cli, comp: str, sub: str, ads: list[str]) -> str:
+    """Tenta criar a máquina do alvo. Devolve 'criada', 'sem vaga' ou 'erro'."""
+    chave = alvo['chave'] if alvo['chave'].exists() else CHAVE_SSH
+    img = imagem_ubuntu(comp_cli, comp, alvo['forma'])
+    resultado = 'sem vaga'
+    for ad in ads:
+        for tamanho in alvo['tamanhos']:
+            tam = descricao(tamanho)
+            campos = dict(
+                compartment_id=comp, display_name=alvo['nome'], shape=alvo['forma'], availability_domain=ad,
+                source_details=oci.core.models.InstanceSourceViaImageDetails(
+                    image_id=img, boot_volume_size_in_gbs=alvo['disco_gb']),
+                create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=sub, assign_public_ip=True),
+                metadata={'ssh_authorized_keys': chave.read_text(encoding='utf-8').strip()},
+            )
+            if tamanho is not None:
+                campos['shape_config'] = oci.core.models.LaunchInstanceShapeConfigDetails(
+                    ocpus=tamanho[0], memory_in_gbs=tamanho[1])
+            inst = None
+            for vez in range(1, TENTATIVAS_429 + 1):
+                try:
+                    inst = pedir(comp_cli, oci.core.models.LaunchInstanceDetails(**campos))
+                    break
+                except oci.exceptions.ServiceError as e:
+                    if e.status == 429:
+                        registrar(f'{alvo["nome"]} {tam}: pedido recusado por excesso (429), a Oracle nem olhou '
+                                  f'a vaga — tentativa {vez} de {TENTATIVAS_429}')
+                        continue
+                    if e.status == 500 or 'capacity' in str(e.message).lower():
+                        registrar(f'{alvo["nome"]} {tam}: sem vaga em {ad} ({e.status} {e.code})')
+                        break
+                    if e.code == 'LimitExceeded':
+                        registrar(f'{alvo["nome"]} {tam}: acima do limite da conta em {ad}')
+                        break
+                    registrar(f'ERRO ao criar {alvo["nome"]} {tam} em {ad}: {e.status} {e.code}'
+                              + ('' if NO_GITHUB else f' {e.message}'))
+                    resultado = 'erro'
+                    break
+            if inst is None:
+                continue
+            registrar(f'MÁQUINA CRIADA: {alvo["nome"]} ({tam}) em {ad}'
+                      + ('' if NO_GITHUB else f': {inst.id}') + ' — esperando ligar')
+            for _ in range(60):
+                time.sleep(10)
+                if comp_cli.get_instance(inst.id).data.lifecycle_state == 'RUNNING':
+                    break
+            ip = ip_publico(comp_cli, vcn_cli, comp, inst.id)
+            alvo['registro'].write_text(json.dumps({'id': inst.id, 'ip': ip, 'ad': ad, 'forma': alvo['forma'],
+                                                    'tamanho': tam}, indent=1), encoding='utf-8')
+            registrar(f'{alvo["nome"]} ligada, IP {ip}')
+            avisar(alvo, ip, tam)
+            return 'criada'
+    return resultado
 
 
 def main() -> int:
@@ -118,57 +217,43 @@ def main() -> int:
     comp_cli, vcn_cli = oci.core.ComputeClient(cfg), oci.core.VirtualNetworkClient(cfg)
     ident = oci.identity.IdentityClient(cfg)
 
-    existente = achar(comp_cli.list_instances(comp).data, NOME)
-    if existente:
+    instancias = comp_cli.list_instances(comp).data
+    faltam, ligando = [], False
+    for alvo in ALVOS:
+        existente = achar(instancias, alvo['nome'])
+        if not existente:
+            faltam.append(alvo)
+            continue
         ip = ip_publico(comp_cli, vcn_cli, comp, existente.id) if existente.lifecycle_state == 'RUNNING' else None
-        if ip:
-            VM_JSON.write_text(json.dumps({'id': existente.id, 'ip': ip, 'estado': existente.lifecycle_state},
-                                          indent=1), encoding='utf-8')
-            sc = existente.shape_config
-            registrar(f'máquina já existe e está ligada: {ip} — robô encerrado')
-            encerrar_robo(ip, int(sc.ocpus), int(sc.memory_in_gbs))
-            return 0
-        registrar(f'máquina existe, estado {existente.lifecycle_state}; confiro de novo na próxima volta')
-        return 1
+        if not ip:
+            registrar(f'{alvo["nome"]} existe, estado {existente.lifecycle_state}; confiro de novo na próxima volta')
+            ligando = True
+            continue
+        sc = existente.shape_config
+        tam = ('micro (1 GB)' if existente.shape.endswith('Micro') or not sc
+               else f'{int(sc.ocpus)} OCPU/{int(sc.memory_in_gbs)} GB')
+        alvo['registro'].write_text(json.dumps({'id': existente.id, 'ip': ip, 'estado': existente.lifecycle_state,
+                                                'forma': existente.shape, 'tamanho': tam}, indent=1),
+                                    encoding='utf-8')
+        avisar(alvo, ip, tam)
+    if not faltam:
+        if ligando:
+            return 1
+        encerrar_robo()
+        return 0
 
     sub = garantir_rede(vcn_cli, comp)
-    img = imagem_ubuntu(comp_cli, comp)
     ads = [a.name for a in ident.list_availability_domains(comp).data]
-    detalhes = dict(
-        compartment_id=comp, display_name=NOME, shape='VM.Standard.A1.Flex',
-        source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=img, boot_volume_size_in_gbs=DISCO_GB),
-        create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=sub, assign_public_ip=True),
-        metadata={'ssh_authorized_keys': CHAVE_SSH.read_text(encoding='utf-8').strip()},
-    )
-    for ad in ads:
-        for ocpus, memoria_gb in TAMANHOS:
-            tam = f'{ocpus} OCPU/{memoria_gb} GB'
-            forma = oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=ocpus, memory_in_gbs=memoria_gb)
-            try:
-                inst = comp_cli.launch_instance(oci.core.models.LaunchInstanceDetails(
-                    availability_domain=ad, shape_config=forma, **detalhes)).data
-            except oci.exceptions.ServiceError as e:
-                if e.status in (500, 429) or 'capacity' in str(e.message).lower():
-                    registrar(f'sem vaga para {tam} em {ad} ({e.status} {e.code})')
-                    continue
-                if e.code == 'LimitExceeded':  # conta Free Tier: 4/24 passa do limite grátis
-                    registrar(f'{tam} acima do limite da conta em {ad}: tento o próximo tamanho')
-                    continue
-                registrar(f'ERRO ao criar {tam} em {ad}: {e.status} {e.code}' + ('' if NO_GITHUB else f' {e.message}'))
-                return 3
-            registrar(f'MÁQUINA CRIADA ({tam}) em {ad}' + ('' if NO_GITHUB else f': {inst.id}') + ' — esperando ligar')
-            for _ in range(60):
-                time.sleep(10)
-                estado = comp_cli.get_instance(inst.id).data.lifecycle_state
-                if estado == 'RUNNING':
-                    break
-            ip = ip_publico(comp_cli, vcn_cli, comp, inst.id)
-            VM_JSON.write_text(json.dumps({'id': inst.id, 'ip': ip, 'ad': ad, 'ocpus': ocpus,
-                                           'memoria_gb': memoria_gb}, indent=1), encoding='utf-8')
-            registrar(f'máquina ligada, IP {ip} — robô encerrado')
-            encerrar_robo(ip, ocpus, memoria_gb)
-            return 0
-    registrar('sem vaga em nenhum tamanho: tento de novo em 5 min')
+    resultados = [tentar(alvo, comp_cli, vcn_cli, comp, sub, ads) for alvo in faltam]
+    ainda = [a['nome'] for a, r in zip(faltam, resultados) if r != 'criada']
+    if not ainda:
+        if ligando:
+            return 1
+        encerrar_robo()
+        return 0
+    if 'erro' in resultados and 'criada' not in resultados:
+        return 3
+    registrar('ainda falta: ' + ', '.join(ainda) + ' — tento de novo em 5 min')
     return 2
 
 

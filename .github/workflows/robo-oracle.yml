@@ -1,7 +1,9 @@
-# Robô que tenta criar a máquina GRATUITA da Oracle (São Paulo, ARM 4 OCPU / 24 GB) para o Florest Web,
-# sem depender do PC do dono. Tenta a cada 5 min até conseguir; aí abre um aviso (issue) e se desliga.
+# Robô que tenta criar as máquinas GRATUITAS da Oracle (São Paulo): ARM 2 OCPU / 12 GB (ou 1 / 6) para o
+# Florest Web e a micro para o servidor do Nota Direta, sem depender do PC do dono. Tenta a cada 5 min;
+# a cada máquina criada abre um aviso (issue) e, com todas criadas, se desliga.
 # Corrente: cada execução dura ~5,5 h e dispara a seguinte; o cron fica só de reserva.
-# Segredos (criptografados): OCI_API_KEY (chave privada da API), OCI_CONFIG (~/.oci/config), OCI_SSH_PUB.
+# Segredos (criptografados): OCI_API_KEY (chave privada da API), OCI_CONFIG (~/.oci/config), OCI_SSH_PUB
+# e OCI_SSH_PUB_ND (chave pública de acesso à máquina do Nota Direta).
 # Repositório público: o registro da execução é público — o robô não imprime identificadores da conta.
 name: robo-oracle
 on:
@@ -30,6 +32,7 @@ jobs:
           OCI_API_KEY: ${{ secrets.OCI_API_KEY }}
           OCI_CONFIG: ${{ secrets.OCI_CONFIG }}
           OCI_SSH_PUB: ${{ secrets.OCI_SSH_PUB }}
+          OCI_SSH_PUB_ND: ${{ secrets.OCI_SSH_PUB_ND }}
           GH_TOKEN: ${{ github.token }}
           ROBO_CI: '1'
         run: |
@@ -38,7 +41,8 @@ jobs:
           printf '%s\n' "$OCI_API_KEY" > ~/.oci/forest_oci_api.pem
           printf '%s\n' "$OCI_CONFIG" > ~/.oci/config
           printf '%s\n' "$OCI_SSH_PUB" > ~/.ssh/forest_oracle.pub
-          # 0 = conseguiu · 1 = máquina existe mas ainda não ligou · 2 = sem vaga (o normal enquanto espera)
+          [ -n "$OCI_SSH_PUB_ND" ] && printf '%s\n' "$OCI_SSH_PUB_ND" > ~/.ssh/notadireta_oracle.pub
+          # 0 = todas criadas · 1 = máquina existe mas ainda não ligou · 2 = ainda falta alguma (o normal enquanto espera)
           # 3/4 = erro. O cron do GitHub atrasa ou nem dispara, então cada execução tenta a cada 5 min
           # por ~5,5 h e, no fim, dispara a próxima. 3 erros seguidos = falha (o GitHub avisa por e-mail).
           inicio=$(date +%s); erros=0
